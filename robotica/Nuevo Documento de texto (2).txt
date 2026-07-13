@@ -1,0 +1,243 @@
+/*
+ * Modulo de bus: ESP32-WROVER-E + A7670SA (LTE + GNSS)
+ * Proyecto: Sistema IoT de tiempo de llegada de buses
+ *
+ * Que hace:
+ *   1. Lee posicion GPS/GNSS del A7670SA por comandos AT.
+ *   2. Escucha SMS entrantes y los interpreta como comandos.
+ *   3. Envia la posicion a Supabase por HTTP POST usando la red celular (no WiFi).
+ *   4. Todo corre en tareas FreeRTOS separadas para que nada se bloquee entre si.
+ *
+ * IMPORTANTE: la sintaxis exacta de los comandos AT+HTTP... puede variar segun
+ * el firmware de tu placa breakout especifica. Si algun comando falla, revisa
+ * el manual "AT Command Manual" de tu modulo y ajusta ese comando puntual.
+ */
+
+#include <Arduino.h>
+#include <HardwareSerial.h>
+
+// ---------------- CONFIGURACION: AJUSTA ESTOS VALORES ----------------
+#define MODEM_RX_PIN 16      // ESP32 RX  <- A7670SA TXD
+#define MODEM_TX_PIN 17      // ESP32 TX  -> A7670SA RXD
+#define PWRKEY_PIN   4        // Control de encendido del modem
+#define MODEM_BAUD   115200
+
+const char* BUS_ID = "bus_1";                 // AJUSTAR: id de este bus
+const char* APN     = "TU_APN_AQUI";           // AJUSTAR: APN de tu operador (ej. "imovil.entelpcs.cl")
+
+const char* SUPABASE_URL    = "https://TU_PROYECTO.supabase.co/rest/v1/posiciones_bus";
+const char* SUPABASE_APIKEY = "TU_ANON_KEY";   // AJUSTAR
+
+// Coordenadas de los paraderos (obtenidas desde el frontend / Google Maps)
+const double PARADERO_ABAJO_LAT  = -33.0260826;  // Paradero donde hacen fila (salida)
+const double PARADERO_ABAJO_LON  = -71.5631777;
+const double PARADERO_ARRIBA_LAT = -33.0712075;  // Universidad
+const double PARADERO_ARRIBA_LON = -71.5539618;
+
+const unsigned long INTERVALO_GNSS_MS = 5000;   // cada cuanto se lee el GPS
+const unsigned long INTERVALO_HTTP_MS = 10000;  // cada cuanto se envia a Supabase
+// -----------------------------------------------------------------------
+
+HardwareSerial modem(1); // UART1 del ESP32 hacia el A7670SA
+
+struct PosicionGPS {
+  double lat;
+  double lon;
+  bool valida;
+};
+
+PosicionGPS posicionActual = {0, 0, false};
+SemaphoreHandle_t mutexPosicion; // protege posicionActual entre tareas
+
+// ---------------- UTILIDAD: enviar comando AT y leer respuesta ----------------
+String enviarAT(const String &comando, unsigned long timeoutMs = 2000) {
+  while (modem.available()) modem.read(); // limpia basura previa
+  modem.println(comando);
+
+  String respuesta = "";
+  unsigned long inicio = millis();
+  while (millis() - inicio < timeoutMs) {
+    while (modem.available()) {
+      respuesta += (char)modem.read();
+    }
+  }
+  return respuesta;
+}
+
+void encenderModem() {
+  pinMode(PWRKEY_PIN, OUTPUT);
+  digitalWrite(PWRKEY_PIN, LOW);
+  delay(1000);
+  digitalWrite(PWRKEY_PIN, HIGH);
+  delay(3000); // tiempo de arranque; ajustar si tu placa breakout indica otro valor
+}
+
+// ---------------- Distancia entre dos puntos GPS (formula Haversine) ----------------
+double distanciaMetros(double lat1, double lon1, double lat2, double lon2) {
+  const double R = 6371000.0;
+  double dLat = radians(lat2 - lat1);
+  double dLon = radians(lon2 - lon1);
+  double a = sin(dLat / 2) * sin(dLat / 2) +
+             cos(radians(lat1)) * cos(radians(lat2)) *
+             sin(dLon / 2) * sin(dLon / 2);
+  double c = 2 * atan2(sqrt(a), sqrt(1 - a));
+  return R * c;
+}
+
+// ============================================================
+// TAREA 1: GNSS — lee la posicion periodicamente
+// ============================================================
+void tareaGNSS(void *parametro) {
+  enviarAT("AT+CGNSPWR=1", 2000); // enciende el receptor GNSS
+
+  for (;;) {
+    String resp = enviarAT("AT+CGNSINF", 2000);
+    // Respuesta tipica:
+    // +CGNSINF: 1,1,20260101120000.000,-33.026000,-71.563000,15.0,...
+    //           ^run,^fix,     ^fecha,      ^lat,       ^lon
+    int idx = resp.indexOf("+CGNSINF:");
+    if (idx != -1) {
+      String datos = resp.substring(idx + 9);
+      datos.trim();
+
+      int campo = 0, desde = 0;
+      double lat = 0, lon = 0;
+      bool fijado = false;
+
+      for (int i = 0; i <= datos.length(); i++) {
+        if (i == datos.length() || datos.charAt(i) == ',') {
+          String valor = datos.substring(desde, i);
+          if (campo == 1 && valor.toInt() == 1) fijado = true; // fix GNSS valido
+          if (campo == 3) lat = valor.toDouble();
+          if (campo == 4) lon = valor.toDouble();
+          desde = i + 1;
+          campo++;
+        }
+      }
+
+      if (fijado && lat != 0 && lon != 0) {
+        if (xSemaphoreTake(mutexPosicion, pdMS_TO_TICKS(200)) == pdTRUE) {
+          posicionActual.lat = lat;
+          posicionActual.lon = lon;
+          posicionActual.valida = true;
+          xSemaphoreGive(mutexPosicion);
+        }
+      }
+    }
+    vTaskDelay(pdMS_TO_TICKS(INTERVALO_GNSS_MS));
+  }
+}
+
+// ============================================================
+// TAREA 2: SMS — escucha comandos entrantes
+// ============================================================
+void procesarComandoSMS(String texto) {
+  texto.toLowerCase();
+  Serial.println("SMS recibido: " + texto);
+
+  if (texto.indexOf("reiniciar ruta") != -1) {
+    Serial.println("-> Ejecutando: reiniciar ruta");
+    // TODO: logica para reiniciar el estado de la ruta si se necesita
+  }
+}
+
+void tareaSMS(void *parametro) {
+  enviarAT("AT+CMGF=1", 1000);          // modo texto
+  enviarAT("AT+CNMI=2,2,0,0,0", 1000);  // el SMS entrante llega directo por UART como +CMT
+
+  String buffer = "";
+  for (;;) {
+    while (modem.available()) {
+      char c = (char)modem.read();
+      buffer += c;
+
+      if (buffer.indexOf("+CMT:") != -1 && buffer.endsWith("\n")) {
+        // La siguiente linea que llega es el cuerpo del mensaje
+        unsigned long inicio = millis();
+        String cuerpo = "";
+        while (millis() - inicio < 2000) {
+          if (modem.available()) {
+            char c2 = (char)modem.read();
+            cuerpo += c2;
+            if (c2 == '\n') break;
+          }
+        }
+        cuerpo.trim();
+        if (cuerpo.length() > 0) procesarComandoSMS(cuerpo);
+        buffer = "";
+      }
+
+      if (buffer.length() > 200) buffer = ""; // evita crecimiento sin control
+    }
+    vTaskDelay(pdMS_TO_TICKS(200));
+  }
+}
+
+// ============================================================
+// TAREA 3: HTTP — envia la posicion a Supabase por red celular
+// ============================================================
+void tareaHTTP(void *parametro) {
+  for (;;) {
+    PosicionGPS copia;
+    bool hayDatos = false;
+
+    if (xSemaphoreTake(mutexPosicion, pdMS_TO_TICKS(200)) == pdTRUE) {
+      copia = posicionActual;
+      hayDatos = posicionActual.valida;
+      xSemaphoreGive(mutexPosicion);
+    }
+
+    if (hayDatos) {
+      double distAbajo  = distanciaMetros(copia.lat, copia.lon, PARADERO_ABAJO_LAT, PARADERO_ABAJO_LON);
+      double distArriba = distanciaMetros(copia.lat, copia.lon, PARADERO_ARRIBA_LAT, PARADERO_ARRIBA_LON);
+
+      String json = "{";
+      json += "\"bus_id\":\"" + String(BUS_ID) + "\",";
+      json += "\"lat\":" + String(copia.lat, 6) + ",";
+      json += "\"lon\":" + String(copia.lon, 6) + ",";
+      json += "\"dist_paradero_abajo_m\":" + String(distAbajo, 1) + ",";
+      json += "\"dist_paradero_arriba_m\":" + String(distArriba, 1);
+      json += "}";
+
+      enviarAT("AT+HTTPINIT", 1000);
+      enviarAT("AT+HTTPPARA=\"CID\",1", 500);
+      enviarAT("AT+HTTPPARA=\"URL\",\"" + String(SUPABASE_URL) + "\"", 500);
+      enviarAT("AT+HTTPPARA=\"CONTENT\",\"application/json\"", 500);
+      enviarAT("AT+HTTPPARA=\"USERDATA\",\"apikey: " + String(SUPABASE_APIKEY) +
+                "\\r\\nAuthorization: Bearer " + String(SUPABASE_APIKEY) + "\\r\\n\"", 500);
+      enviarAT("AT+HTTPDATA=" + String(json.length()) + ",10000", 500);
+      enviarAT(json, 2000);
+      String resultado = enviarAT("AT+HTTPACTION=1", 8000); // 1 = POST
+      Serial.println("Resultado POST Supabase: " + resultado);
+      enviarAT("AT+HTTPTERM", 500);
+    } else {
+      Serial.println("Sin fix GNSS todavia, se omite el envio.");
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(INTERVALO_HTTP_MS));
+  }
+}
+
+// ============================================================
+// SETUP / LOOP
+// ============================================================
+void setup() {
+  Serial.begin(115200);
+  modem.begin(MODEM_BAUD, SERIAL_8N1, MODEM_RX_PIN, MODEM_TX_PIN);
+
+  encenderModem();
+  enviarAT("AT", 2000);
+  enviarAT("AT+CGDCONT=1,\"IP\",\"" + String(APN) + "\"", 2000);
+  enviarAT("AT+CGACT=1,1", 5000);
+
+  mutexPosicion = xSemaphoreCreateMutex();
+
+  xTaskCreatePinnedToCore(tareaGNSS, "TareaGNSS", 4096, NULL, 1, NULL, 1);
+  xTaskCreatePinnedToCore(tareaSMS,  "TareaSMS",  4096, NULL, 1, NULL, 1);
+  xTaskCreatePinnedToCore(tareaHTTP, "TareaHTTP", 4096, NULL, 1, NULL, 0);
+}
+
+void loop() {
+  // Todo el trabajo real ocurre en las tareas FreeRTOS de arriba
+  vTaskDelay(pdMS_TO_TICKS(1000));
+}

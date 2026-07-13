@@ -1,0 +1,469 @@
+= Autobús con GPS: Sistema IoT de Tiempo de Llegada con ESP32
+Javier Arredondo; Mauricio Zuñiga; Jeremias carrasco
+:toc: left
+:toclevels: 3
+:sectnums:
+:icons: font
+:source-highlighter: highlight.js
+:imagesdir: imagenes
+:lang: es
+:figure-caption!:
+:table-caption!:
+
+
+== Introducción
+
+Este informe documenta el desarrollo de un sistema de rastreo GPS para un
+autobús universitario, construido como parte del curso de robótica. El
+sistema permite conocer en tiempo real la posición del bus y estimar cuánto
+tiempo falta para que llegue a un paradero fijo, sin depender de que un
+operador reporte manualmente su ubicación.
+
+El proyecto se compone de dos módulos ESP32 independientes:
+
+* Un módulo instalado en el bus, que obtiene su posición mediante GNSS y la
+  reporta periódicamente a un servidor a través de una conexión celular 4G.
+* Un módulo instalado en el paradero, que consulta ese servidor y muestra en
+  una pantalla LCD el tiempo estimado de llegada del próximo bus.
+
+Ambos módulos ejecutan su lógica sobre FreeRTOS, un sistema operativo en
+tiempo real que permite correr varias tareas de forma concurrente dentro del
+mismo microcontrolador (justificación detallada en
+<<Justificación del Uso de FreeRTOS>>).
+
+Como servidor de almacenamiento y API se utilizó Supabase, una decisión que
+se explica con más detalle en <<Backend: Supabase>>.
+
+
+== Arquitectura General del Sistema
+
+El sistema completo está compuesto por cinco piezas que se comunican en
+cadena:
+
+[cols="2,5", options="header"]
+|===
+| Componente | Rol
+
+| Módulo Bus (LilyGO T-A7670)
+| Obtiene la posición GNSS del bus y la envía por red celular (LTE) a
+  Supabase cada 10 segundos. Además escucha SMS entrantes y responde con la
+  ubicación actual.
+
+| Módulo Paradero (ESP32 DevKit V1 + LCD 1602)
+| Consulta Supabase por WiFi cada 10 segundos y muestra en la pantalla LCD el
+  tiempo estimado de llegada del bus y la hora de la próxima salida.
+
+| Supabase (PostgreSQL + PostGIS)
+| Backend en la nube. Almacena las posiciones reportadas y expone una API
+  REST que consumen tanto el módulo del paradero como el frontend web.
+
+| Frontend web (React + Leaflet)
+| Mapa que muestra la posición del bus en vivo, desarrollado en una fase
+  anterior del proyecto y conectado a Supabase mediante su función Realtime.
+
+| Grafana
+| Panel de monitoreo con el histórico de posiciones, filtrable por bus.
+|===
+
+De estos cinco componentes, este informe se centra en los dos módulos ESP32
+(bus y paradero) y en su integración con Supabase, que es la parte
+correspondiente al alcance del curso de robótica.
+
+
+== Justificación del Uso de FreeRTOS
+
+El enunciado exige programar la ESP32 en C/C++ usando un sistema operativo
+en tiempo real, entre FreeRTOS o Zephyr. El equipo optó por **FreeRTOS**
+por las siguientes razones:
+
+* *Ya viene integrado en el core de Arduino para ESP32.* No fue necesario
+  instalar un toolchain ni un SDK adicional: el equipo pudo seguir
+  trabajando desde Arduino IDE, que ya conocía de proyectos anteriores.
+
+* *El módulo del bus necesita hacer tres cosas a la vez sin bloquearse entre
+  sí:* leer el GNSS cada 5 segundos, escuchar SMS entrantes en cualquier
+  momento, y enviar la posición por HTTP cada 10 segundos (una operación que
+  puede tardar varios segundos en responder por red celular). Con un único
+  `loop()` secuencial, una llamada HTTP lenta retrasaría la lectura del GPS
+  o la atención de un SMS. FreeRTOS permite correr cada tarea de forma
+  independiente.
+
+* *El ESP32-WROVER-E es dual-core.* FreeRTOS permite fijar tareas a un
+  núcleo específico con `xTaskCreatePinnedToCore`. Esto se usó para separar
+  la tarea HTTP (núcleo 0), que puede demorarse varios segundos esperando
+  respuesta de la red, de las tareas de GNSS y SMS (núcleo 1), que deben
+  mantenerse responsivas.
+
+* *Las tres tareas comparten el mismo UART físico hacia el módem A7670SA.*
+  Sin un mecanismo de sincronización, dos tareas enviando comandos AT al
+  mismo tiempo corrompen la respuesta que llega por el puerto serial. Se
+  usó un mutex (`mutexModem`) para serializar el acceso, y otro
+  (`mutexPosicion`) para proteger la estructura compartida donde se guarda
+  la última posición leída.
+
+Se descartó Zephyr porque exige salir del ecosistema Arduino (build system
+propio basado en `west`/CMake, drivers distintos), lo que se evaluó como una
+complejidad adicional no justificada para el alcance y los tiempos del
+curso, considerando que el equipo ya tenía experiencia previa con Arduino
+IDE.
+
+
+== Lista de Componentes
+
+[cols="3,6,1", options="header"]
+|===
+| Componente | Descripción | Cantidad
+
+| LilyGO T-A7670 (ESP32-WROVER-E + módem A7670SA)
+| Placa con ESP32 y módem celular LTE + GNSS integrados en la misma PCB
+  (no requiere cableado externo entre el ESP32 y el módem). Es el "cerebro"
+  del módulo instalado en el bus.
+| 1
+
+| ESP32 DevKit V1
+| Placa de desarrollo con WiFi integrado. Controla la pantalla LCD del
+  módulo del paradero y hace las consultas HTTP a Supabase.
+| 1
+
+| Pantalla LCD 1602 (modo 4 bits)
+| Pantalla de 16x2 caracteres donde se muestra el tiempo estimado de llegada
+  y la próxima hora de salida.
+| 1
+
+| Chip SIM prepago con datos (Entel)
+| Provee la conexión celular 4G que usa el módulo del bus para enviar su
+  posición a Supabase. APN utilizado: `bam.entelpcs.cl`.
+| 1
+
+| Batería externa / power bank
+| Alimenta al módulo del bus, conectado al puerto USB del vehículo.
+| 1
+
+| Cables de conexión (jumpers)
+| Para las conexiones entre el ESP32 DevKit V1 y la pantalla LCD.
+| Varios
+|===
+
+NOTE: El módem A7670SA de la LilyGO T-A7670 está integrado en la misma placa
+que el ESP32, por lo que no requirió el cableado externo, la fuente de
+alimentación dedicada ni el capacitor de respaldo que se habían evaluado
+inicialmente para una implementación con ESP32 y módulo A7670SA por
+separado.
+
+
+== Esquemático y Tablas de Conexión
+
+=== Módulo Bus — LilyGO T-A7670
+
+El módem está conectado internamente en la PCB de la LilyGO T-A7670 (revisión
+v1.4), por lo que estos pines son fijos de fábrica y no requieren cableado
+por parte del usuario. Se documentan aquí como referencia, ya que fueron
+necesarios para escribir el firmware:
+
+[cols="3,2,5", options="header"]
+|===
+| Función | GPIO ESP32 | Descripción
+
+| UART hacia el módem (RX) | GPIO 26 | Recibe datos desde el A7670SA (TX del módem)
+| UART hacia el módem (TX) | GPIO 27 | Envía datos hacia el A7670SA (RX del módem)
+| PWRKEY / POWER_EN        | GPIO 4  | Controla el encendido del módem
+| MODEM_RESET              | GPIO 5  | Reset por hardware del módem
+| LED indicador             | GPIO 12 | LED integrado, usado para indicar que el código está corriendo
+| Batería (ADC)             | GPIO 35 | Lectura del voltaje de batería
+|===
+
+Adicionalmente, la SIM se inserta en el slot inferior de la placa y se deben
+conectar las antenas externas: la antena LTE (conector IPEX más grande) y la
+antena GPS (conector IPEX más pequeño). El módem nunca debe encenderse sin la
+antena LTE conectada, ya que transmitir sin carga puede dañar el
+amplificador de potencia.
+
+=== Módulo Paradero — ESP32 DevKit V1 + LCD 1602
+
+[cols="2,2,4", options="header"]
+|===
+| Pin LCD 1602 | Pin ESP32 (GPIO) | Función
+
+| RS | 19 | Selección de registro
+| E  | 23 | Habilitación (enable)
+| D4 | 18 | Bus de datos (bit 4)
+| D5 | 5  | Bus de datos (bit 5)
+| D6 | 26 | Bus de datos (bit 6)
+| D7 | 27 | Bus de datos (bit 7)
+| RW | GND (fijo) | Modo escritura permanente
+|===
+
+NOTE: La pantalla se maneja en modo de 4 bits, por lo que solo se usan las
+líneas D4-D7 del bus de datos del LCD (D0-D3 quedan sin conectar).
+
+
+== Backend: Supabase
+
+Aunque el enunciado original del proyecto no especifica el uso de Supabase
+—deja abierta la elección del servidor y sugiere alternativas como un
+servidor REST propio con PostgreSQL y PostGIS—, el equipo adoptó Supabase
+por recomendación del profesor durante el desarrollo. La decisión priorizó
+reducir el tiempo de implementación del backend para enfocar el esfuerzo en
+lograr que la cadena GPS → base de datos → pantalla funcionara de punta a
+punta, en lugar de construir y desplegar un servidor propio desde cero.
+
+Supabase entrega una base PostgreSQL con la extensión PostGIS habilitada, más
+una API REST autogenerada y un canal de datos en tiempo real (Realtime) sin
+necesidad de escribir un servidor aparte. Se definieron tres tablas:
+
+[cols="2,5", options="header"]
+|===
+| Tabla | Propósito
+
+| `gps`
+| Guarda cada posición reportada por el módulo del bus (`bus_id`, `lat`,
+  `lon`, marca de tiempo generada por el propio servidor).
+
+| `horarios`
+| Almacena los horarios de salida programados, usados para mostrar la
+  próxima salida en el LCD del paradero.
+
+| `servicio`
+| Bandera de estado general (`activo`/`mensaje`), usada para mostrar
+  "sin servicio hoy" cuando corresponde, sin depender de que existan o no
+  registros GPS recientes.
+|===
+
+El frontend web (mapa en vivo) consume estas tablas mediante Supabase
+Realtime, por lo que la posición del bus se actualiza en el navegador sin
+recargar la página. El módulo del paradero, en cambio, hace una consulta
+HTTP `GET` simple cada 10 segundos en lugar de mantener una conexión
+persistente, ya que implementar un cliente WebSocket en el ESP32 no se
+justificaba para una pantalla que solo necesita refrescarse cada pocos
+segundos.
+
+La API key incluida en el firmware es la clave pública ("publishable"/anon)
+del proyecto, pensada para exponerse en clientes como este; el control de
+qué se puede leer o escribir en cada tabla queda a cargo de las políticas de
+Row Level Security (RLS) de Supabase, que a la fecha de este informe siguen
+en revisión por el equipo.
+
+
+== Código Utilizado
+
+El código fuente completo de ambos módulos se entrega junto con este
+informe. A continuación se documentan los fragmentos más relevantes.
+
+=== Módulo Bus — Lectura de posición GNSS
+
+Una tarea de FreeRTOS dedicada consulta el módem cada 5 segundos con el
+comando `AT+CGNSSINFO` (específico de la familia SIMCOM A76XX; los módulos
+más antiguos como el SIM800/SIM7000 usan `AT+CGPSINF`, que no aplica aquí) y
+guarda la posición bajo un mutex para que otras tareas puedan leerla de
+forma segura:
+
+[source,cpp]
+----
+void tareaGNSS(void *parametro) {
+  enviarAT("AT+CGNSSPWR=1,1", 2000); // enciende el receptor GNSS
+  delay(2000);
+
+  for (;;) {
+    String resp = enviarAT("AT+CGNSSINFO", 3000);
+
+    double latBuf = 0, lonBuf = 0;
+    if (parsearGPS(resp, latBuf, lonBuf)) {
+      if (xSemaphoreTake(mutexPosicion, pdMS_TO_TICKS(200)) == pdTRUE) {
+        posicionActual.lat = latBuf;
+        posicionActual.lon = lonBuf;
+        posicionActual.valida = true;
+        posicionActual.timestamp = millis();
+        xSemaphoreGive(mutexPosicion);
+      }
+    }
+    vTaskDelay(pdMS_TO_TICKS(INTERVALO_GNSS_MS));
+  }
+}
+----
+
+El parseo de `AT+CGNSSINFO` requiere buscar los campos "N"/"S" y "E"/"W" en
+la respuesta, ya que la posición del signo de la coordenada depende de cuál
+de esas letras aparece justo después:
+
+[source,cpp]
+----
+if (idxNS < 1 || idxEW < 1) return false;  // sin fix
+
+lat = campos[idxNS - 1].toDouble();
+lon = campos[idxEW - 1].toDouble();
+
+if (campos[idxNS] == "S") lat = -lat;
+if (campos[idxEW] == "W") lon = -lon;
+----
+
+=== Módulo Bus — Envío de posición a Supabase
+
+Otra tarea, en un núcleo distinto, calcula la distancia del bus a ambos
+paraderos con la fórmula de Haversine y envía la posición por HTTP `POST`
+usando comandos AT sobre la red celular:
+
+[source,cpp]
+----
+double distanciaMetros(double lat1, double lon1, double lat2, double lon2) {
+  const double R = 6371000.0;
+  double dLat = (lat2 - lat1) * DEG_TO_RAD;
+  double dLon = (lon2 - lon1) * DEG_TO_RAD;
+  double a = sin(dLat / 2) * sin(dLat / 2) +
+             cos(lat1 * DEG_TO_RAD) * cos(lat2 * DEG_TO_RAD) *
+             sin(dLon / 2) * sin(dLon / 2);
+  double c = 2 * atan2(sqrt(a), sqrt(1 - a));
+  return R * c;
+}
+----
+
+[source,cpp]
+----
+String json = "{";
+json += "\"bus_id\":\"" + String(BUS_ID) + "\",";
+json += "\"lat\":" + String(copia.lat, 6) + ",";
+json += "\"lon\":" + String(copia.lon, 6) + ",";
+json += "\"dist_paradero_abajo_m\":" + String(distAbajo, 1) + ",";
+json += "\"dist_paradero_arriba_m\":" + String(distArriba, 1);
+json += "}";
+
+enviarAT("AT+HTTPINIT", 3000);
+enviarAT("AT+HTTPPARA=\"URL\",\"" + urlConApikey + "\"", 2000);
+enviarAT("AT+HTTPPARA=\"CONTENT\",\"application/json\"", 1000);
+enviarAT("AT+HTTPDATA=" + String(json.length()) + ",10000", 2000);
+Modem.print(json);
+String resp = enviarAT("AT+HTTPACTION=1", 10000); // 1 = POST
+enviarAT("AT+HTTPTERM", 1000);
+----
+
+La marca de tiempo (`ts`) no se envía desde el ESP32: se genera
+automáticamente en el servidor al insertar el registro, lo que evita
+depender de que el módulo tenga la hora correcta.
+
+=== Módulo Bus — Respuesta por SMS
+
+La tercera tarea escucha SMS entrantes. Si el mensaje recibido contiene la
+palabra "ubicacion", responde al mismo número con un link de Google Maps
+apuntando a la última posición GPS válida:
+
+[source,cpp]
+----
+void procesarComandoSMS(const String &numero, const String &cuerpo) {
+  String texto = normalizarTexto(cuerpo);
+
+  if (texto.indexOf("ubicacion") != -1) {
+    responderConUbicacion(numero);
+  } else {
+    enviarSMS(numero, "Comando no reconocido. Envia UBICACION para recibir la posicion del bus.");
+  }
+}
+----
+
+=== Módulo Paradero — Cálculo de ETA y actualización del LCD
+
+El ESP32 del paradero consulta tres tablas de Supabase en cada ciclo: primero
+revisa si el servicio está activo, luego busca la última posición del bus y,
+si hay datos, calcula el tiempo estimado de llegada localmente usando la
+distancia Haversine y una velocidad promedio asumida:
+
+[source,cpp]
+----
+int calcularETA(double busLat, double busLon) {
+  double distRestante = distanciaMetros(busLat, busLon,
+                                         PARADERO_ARRIBA_LAT, PARADERO_ARRIBA_LON);
+  if (distRestante < 50) return 0;
+
+  double velMs = VELOCIDAD_PROMEDIO_KMH * 1000.0 / 3600.0;
+  int etaMin = (int)(distRestante / velMs / 60.0);
+  return (etaMin < 1) ? 1 : etaMin;
+}
+----
+
+[source,cpp]
+----
+void realizarConsulta() {
+  if (!consultarServicioActivo()) return;
+
+  double busLat, busLon;
+  if (!consultarUltimaPosicion(busLat, busLon)) {
+    mostrarError("Sin datos bus");
+    return;
+  }
+
+  int etaMinutos = calcularETA(busLat, busLon);
+  String proximaSalida = consultarProximaSalida();
+
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Llega en ");
+  lcd.print(etaMinutos);
+  lcd.print(" min   ");
+
+  lcd.setCursor(0, 1);
+  lcd.print("Sale: ");
+  lcd.print(proximaSalida);
+}
+----
+
+El WiFi se reconecta automáticamente con backoff exponencial (1s, 2s, 4s...
+hasta un máximo de 60s) si la conexión se cae, para que el cartel no quede
+colgado indefinidamente sin datos.
+
+
+== Desviaciones respecto al enunciado original
+
+Con fines de transparencia, se documentan los puntos donde la implementación
+final difiere de lo pedido en el enunciado del proyecto:
+
+* *Pantalla LCD 1602 en vez de OLED.* El enunciado especifica una pantalla
+  OLED para el módulo del paradero; por disponibilidad de hardware del
+  equipo se usó una LCD 1602, que cumple la misma función de mostrar el
+  mensaje de tiempo de llegada.
+
+* *Respuesta por SMS con link de Google Maps en vez del formato de dos
+  líneas del enunciado* (`GPS: ...` / `SERVER: 200 OK`). Se optó por un
+  comando por palabra clave ("ubicacion") que responde con un link directo
+  y accionable en vez de coordenadas crudas. No se implementó una consulta
+  explícita a un endpoint `/status` de salud del servidor dentro de la
+  respuesta SMS; la validación de conectividad queda registrada en el log
+  serial de cada intento de `POST`.
+
+* *ETA calculado con velocidad promedio fija (20 km/h) en vez de velocidad
+  real entre registros consecutivos.* El enunciado sugiere calcular la
+  velocidad a partir de dos posiciones consecutivas con una consulta SQL
+  (`LAG` sobre la tabla `gps`). El equipo priorizó tener un ETA funcionando
+  de punta a punta y dejó ese cálculo más preciso como mejora futura.
+
+* *Uso de Supabase en vez de un servidor REST propio.* El enunciado no
+  menciona Supabase; se adoptó después de iniciado el desarrollo, por
+  sugerencia del profesor, para reducir el tiempo de implementación del
+  backend.
+
+
+== Posibles Usos de esta Tecnología
+
+Si bien este proyecto fue desarrollado con fines académicos, la combinación
+de GNSS, conectividad celular y bases de datos en tiempo real tiene
+aplicaciones directas en la industria:
+
+* *Transporte público:* sistemas de seguimiento de buses o metros que
+  informan a los pasajeros el tiempo real de espera, reduciendo la
+  incertidumbre en los paraderos.
+
+* *Transporte escolar:* apps que permiten a los apoderados ver en tiempo
+  real dónde está el bus del colegio y a qué hora llegará.
+
+* *Logística y flotas de reparto:* seguimiento de camiones o vehículos de
+  entrega para estimar tiempos de llegada a destino y optimizar rutas.
+
+* *Turismo:* seguimiento en vivo de buses turísticos o de excursión para
+  que los pasajeros sepan cuándo abordar.
+
+* *Gestión de emergencias:* despacho y seguimiento de vehículos de
+  emergencia (ambulancias, bomberos) con tiempo estimado de llegada.
+
+* *Agricultura y minería:* monitoreo de maquinaria o vehículos en zonas sin
+  cobertura WiFi, donde la conectividad celular es la única opción viable.
+
+* *Prototipado de productos IoT:* la combinación ESP32 + GNSS + LTE es una
+  base habitual y de bajo costo para el desarrollo de productos de
+  seguimiento de activos (asset tracking).

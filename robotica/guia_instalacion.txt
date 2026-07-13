@@ -1,0 +1,111 @@
+# Guía de instalación — LilyGO T-A7670 (ESP32 + A7670SA LTE/GNSS)
+# Proyecto: Sistema IoT de tiempo de llegada de buses (UVM)
+
+Sigue estos pasos en orden. Están pensados para que cualquiera del equipo pueda cargar el código.
+
+## 1. Instalar Arduino IDE
+
+Descarga la versión más reciente desde arduino.cc/en/software e instálala.
+
+## 2. Agregar soporte para placas ESP32
+
+1. Abre Arduino IDE → `Archivo` → `Preferencias`.
+2. En "Gestor de URLs Adicionales de Tarjetas", pega:
+   ```
+   https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json
+   ```
+3. Ve a `Herramientas` → `Placa` → `Gestor de tarjetas`, busca "esp32" (por Espressif Systems) e instala.
+
+## 3. Instalar el driver USB
+
+La LilyGO T-A7670 usa chip **CP2102** o **CH340** (depende de la revisión). Instala ambos por si acaso:
+
+- **CP2102**: https://www.silabs.com/developers/usb-to-uart-bridge-vcp-drivers
+- **CH340**: buscar "CH340 driver" + tu sistema operativo
+
+Sin este driver, el puerto no aparece en `Herramientas` → `Puerto`.
+
+## 4. Preparar la LilyGO T-A7670
+
+**Orden importante (¡no saltarse!):**
+
+1. Inserta la **SIM** en el slot del A7670SA (en la parte inferior de la placa).
+2. Conecta la **antena LTE** al conector IPEX (más grande).
+3. Conecta la **antena GPS** al conector IPEX (más pequeño).
+   → **Nunca enciendas el módem sin antena LTE puesta** (puede dañarlo).
+4. Conecta la LilyGO a la compu por **USB-C**.
+
+⚠️ **La LilyGO T-A7670 tiene el módem integrado en la PCB.**
+   No necesita cableado externo ni alimentación separada para el módem.
+   Los pines UART ya vienen conectados internamente (GPIO26=RX, GPIO27=TX).
+
+## 5. Configurar el código (credenciales ya están puestas)
+
+Abre `lilygo_T-A7670_bus.ino` en Arduino IDE.
+
+Las credenciales ya vienen configuradas:
+- ✅ **URL Supabase**: https://idyzqzftkavuqunlozxj.supabase.co/rest/v1/gps
+- ✅ **API Key**: sb_publishable_nWNQbxZbrc1eo7az0EF26g_CyzQTeX0
+- ✅ **APN**: bam.entelpcs.cl (Entel Chile)
+- ✅ **BUS_ID**: bus_1
+
+Solo si quieres cambiar el nombre del bus, edita:
+   `const char* BUS_ID = "bus_1";`
+
+## 6. Instalar las librerías necesarias
+
+En Arduino IDE → `Herramientas` → `Administrar bibliotecas`, busca e instala:
+
+- **ArduinoJson** (by Benoit Blanchon) — para el LCD
+- **LiquidCrystal** (viene por defecto) — para el LCD
+
+(El código de la LilyGO no necesita librerías externas; usa HardwareSerial y FreeRTOS que vienen en el core ESP32).
+
+## 7. Seleccionar la placa y el puerto
+
+1. `Herramientas` → `Placa` → `ESP32 Arduino` → **ESP32 Wrover Module**
+2. `Herramientas` → `Puerto` → selecciona el COM que apareció al conectar la LilyGO
+3. `Herramientas` → `Velocidad de subida` → **115200** (si falla, baja a 921600)
+
+## 8. Subir el código
+
+1. Presiona el botón **→ (Subir)** en Arduino IDE.
+2. Si se queda pegado en "Connecting...":
+   - Mantén presionado **BOOT** (GPIO0) en la LilyGO.
+   - Cuando veas que empieza a transferir, suelta BOOT.
+
+## 9. Verificar que funciona
+
+1. Abre `Herramientas` → `Monitor Serie`, configúralo a **115200 baudios**.
+2. Deberías ver en orden:
+   ```
+   Bus Tracker — LilyGO T-A7670
+   [MODEM] Encendiendo A7670SA...
+   [MODEM] Módem responde OK
+   [RED] Configurando APN...
+   [RED] Registrado en la red LTE
+   [GNSS] Receptor encendido, esperando fix...
+   ```
+3. Después de 10-30s (depende de la señal GPS):
+   ```
+   [GNSS] Fix: -33.071234, -71.553456
+   [HTTP] Enviando posición a Supabase...
+   [HTTP] ✓ Datos enviados a Supabase (HTTP 201)
+   ```
+
+## 10. Probar desde Supabase
+
+1. Ve a https://supabase.com/dashboard/project/idyzqzftkavuqunlozxj
+2. Panel izquierdo → **Table Editor** → **gps**
+3. Deberían aparecer filas nuevas cada 10s con lat, lon, distancias.
+
+## 11. Posibles problemas
+
+| Síntoma | Causa posible | Solución |
+|---------|---------------|----------|
+| No responde "OK" al AT | Módem no encendió | Revisar antena LTE + SIM |
+| No se registra en red | APN incorrecto | Verificar que sea "bam.entelpcs.cl" |
+| Sin fix GPS | Sin antena GPS o sin cielo | Llevar la placa a una ventana/exterior |
+| Error HTTP 401 al enviar | API key incorrecta | Verificar SUPABASE_KEY |
+| Error HTTP 0 al enviar | Sin contexto PDP | Verificar que haya saldo en la SIM |
+| No aparece el puerto COM | Driver USB no instalado | Revisar paso 3 |
